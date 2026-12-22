@@ -28,6 +28,12 @@ DEFAULT_PING_MODELS = {
     "deepseek": "deepseek:deepseek-flash",
 }
 
+# Image input alone is insufficient: some adapters turn replies into desktop
+# commands, open a realtime session, or replay a script.
+IMAGE_PING_ADAPTERS = frozenset(
+    {"anthropic", "deepseek", "gemini", "openai_compatible", "openai_responses", "openrouter", "vercel"}
+)
+
 
 # --------------------------------------------------------------------- helpers
 # The narrowest terminal the report still reads on. Below this the wrap is
@@ -304,9 +310,12 @@ def _image_ping_frame() -> tuple[Frame, list[str]]:
 
 
 async def _ping(spec: str, cfg: Config, *, image: bool = False) -> tuple[bool, str]:
-    from .providers import get_provider
+    from .providers import VENDORS, get_provider
     from .providers.base import Message
 
+    vendor, _ = split_spec(spec)
+    if image and VENDORS.get(vendor) not in IMAGE_PING_ADAPTERS:
+        return False, "FAIL image ping is unsupported for this adapter; choose a model that streams plain text replies"
     try:
         p = get_provider(spec, cfg)
         images: tuple[Frame, ...] = ()

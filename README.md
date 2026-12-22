@@ -120,7 +120,10 @@ text provider and defaults for the others. To test just one model, use
 
 To check image input before sharing your screen, run
 `freefall doctor --ping-image --ping-spec openai-compatible:YOUR_MODEL_ID` with your endpoint configured.
-It sends a generated JPEG and checks the model's answer about the picture. This request can incur charges.
+It sends a generated JPEG and expects the four colors in order as plain text. The check supports
+the Anthropic Messages, Gemini, OpenAI Responses and Chat Completions adapters (including
+OpenRouter, DeepSeek, Vercel and compatible servers). Codex/ChatGPT plan, Gemini Computer Use,
+realtime and Demo adapters are skipped before sending an image request. This request can incur charges.
 
 ## How it works
 

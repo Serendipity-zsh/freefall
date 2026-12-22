@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 from PIL import Image
 
-from freefall import cli
+from freefall import cli, providers
 from freefall.config import Config
 from freefall.providers import gemini, openai_compatible
 from freefall.providers.base import ProviderError
@@ -90,8 +90,15 @@ def test_image_ping_requires_an_explicit_model(monkeypatch, capsys):
     assert "--ping-image requires at least one --ping-spec" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("reply", ["Red, green, blue, yellow.", "I can answer text, but I can't see the image."])
-def test_image_ping_checks_synthetic_jpeg_through_custom_adapter(doctor, monkeypatch, reply):
+@pytest.mark.parametrize(
+    ("reply", "matches"),
+    [
+        ("Red, green, blue, yellow.", True),
+        ("I can answer text, but I can't see the image.", False),
+        ('say "red green blue yellow"\ndone', False),
+    ],
+)
+def test_image_ping_checks_synthetic_jpeg_through_custom_adapter(doctor, monkeypatch, reply, matches):
     colors = ["red", "green", "blue", "yellow"]
     monkeypatch.setattr(random, "sample", lambda population, k: colors)
     requests = []
@@ -119,11 +126,24 @@ def test_image_ping_checks_synthetic_jpeg_through_custom_adapter(doctor, monkeyp
     assert not gemini_calls
     assert requests == ["http://localhost:8000/v1/chat/completions"]
     assert "synthetic JPEG requests" in output
-    if reply.startswith("Red"):
+    if matches:
         assert f"{spec:<40} ok" in output
     else:
         assert "FAIL reply did not identify the colors" in output
         assert "Check the ping results above" in output
+
+
+@pytest.mark.parametrize(
+    "spec", ["chatgpt:", "codex:", "gemini-computer-use:vision", "gemini-live:voice", "realtime:voice", "fake:demo"]
+)
+def test_image_ping_reports_unsupported_before_constructing_an_adapter(doctor, monkeypatch, spec):
+    def unexpected_provider(*_args):
+        pytest.fail("an unsupported image ping must stop before constructing the adapter")
+
+    monkeypatch.setattr(providers, "get_provider", unexpected_provider)
+    calls, output = doctor("--ping-image", "--ping-spec", spec)
+    assert calls == []
+    assert "FAIL image ping is unsupported for this adapter" in output
 
 
 def test_shared_key_does_not_turn_a_text_ping_into_a_live_session(monkeypatch):
