@@ -10,6 +10,11 @@ public enum GatewayPlanner: String, CaseIterable, Sendable {
     public var portSetting: String { "gatewayPort.\(vendor)" }
     public static let magpieTokenEnvironment = "MAGPIE_GATEWAY_API_KEY"
 
+    public init?(vendor: String) {
+        guard let gateway = Self.allCases.first(where: { $0.vendor == vendor }) else { return nil }
+        self = gateway
+    }
+
     public func port(in defaults: UserDefaults) -> Int {
         let port = defaults.integer(forKey: portSetting)
         return (1...65535).contains(port) ? port : defaultPort

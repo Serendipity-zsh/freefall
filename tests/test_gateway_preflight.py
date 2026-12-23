@@ -7,7 +7,7 @@ import pytest
 from freefall import cli
 from freefall.config import CWD_CONFIG_UNTRUSTED, Config
 from freefall.providers import _http, gateway, get_provider, vision_probe
-from freefall.providers.base import Frame
+from freefall.providers.base import Frame, Message
 from freefall.safety import egress
 
 
@@ -31,7 +31,7 @@ def sse(*events):
 
 
 @pytest.mark.parametrize("vendor", ["magpie", "cc-switch"])
-def test_preflight_and_serve_use_the_same_loopback_route(monkeypatch, transport, capsys, vendor):
+def test_preflight_and_serve_use_the_same_loopback_route(monkeypatch, transport, capsys, tmp_path, vendor):
     spec = f"{vendor}:group/vision"
     port = 9325
     frame = Frame(b"fixture-image", 256, 256, t=0)
@@ -41,6 +41,10 @@ def test_preflight_and_serve_use_the_same_loopback_route(monkeypatch, transport,
     monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-fixture")
     monkeypatch.setenv("FREEFALL_ANTHROPIC_BASE_URL", "https://configured.invalid/v1")
     monkeypatch.setenv("FREEFALL_OPENAI_COMPATIBLE_BASE_URL", "https://configured.invalid/v1")
+    monkeypatch.setenv("FREEFALL_PROVIDER", f"{vendor}:different-from-environment")
+    monkeypatch.setenv("FREEFALL_GATEWAY_PORT", "9244")
+    config_path = tmp_path / "config.toml"
+    config_path.write_text(f'provider = "{vendor}:different-from-file"\ngateway_port = 9199\n', encoding="utf-8")
     requests = []
 
     def route(request):
@@ -63,9 +67,18 @@ def test_preflight_and_serve_use_the_same_loopback_route(monkeypatch, transport,
     transport(route)
     assert cli.main(["gateway-check", "--provider", spec, "--gateway-port", str(port)]) == 0
     assert json.loads(capsys.readouterr().out) == {"result": "ready"}
-    args = cli.build_parser().parse_args(["serve", "--provider", spec, "--gateway-port", str(port)])
-    planner = get_provider(spec, cli._config_from_args(args))
-    assert requests[0].url == httpx.URL(planner.base_url + requests[0].url.path.removeprefix("/v1"))
+    args = cli.build_parser().parse_args(
+        ["serve", "--provider", spec, "--gateway-port", str(port), "--config", str(config_path)]
+    )
+    cfg = cli._config_from_args(args)
+    assert cfg.provider == spec and cfg.gateway_port == port
+    planner = get_provider(cfg.provider, cfg)
+
+    async def plan():
+        return "".join([text async for text in planner.stream([Message("user", "test run")], images=(frame,))])
+
+    assert vision_probe.matches(asyncio.run(plan()), colors)
+    assert len(requests) == 2 and requests[0].url == requests[1].url
 
 
 @pytest.mark.parametrize(

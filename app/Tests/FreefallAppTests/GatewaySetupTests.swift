@@ -1,7 +1,8 @@
 import Foundation
-import FreefallCore
 import Testing
 @testable import FreefallApp
+@testable import FreefallClient
+@testable import FreefallCore
 
 @MainActor
 @Test func applyingAGatewaySelectsDryRunBeforeSharingAnyScreenData() throws {
@@ -34,6 +35,51 @@ import Testing
 
     state.acceptDisclosure()
     #expect(launches == 1 && state.effectiveMode == .dryRun)
+}
+
+@MainActor
+@Test func aMatchingGatewayReportUsesThePortScopedConsentAndKeepsOtherRecipients() throws {
+    let state = onboardingState()
+    state.autoStartBrain = true
+    state.brainURL = "ws://127.0.0.1:8765/v1/session"
+    state.ensureBrain = { _, _ in }
+    let profile = try #require(GatewayPlanner.Profile(gateway: .ccSwitch, model: "alias", port: 19342))
+    #expect(state.startGatewayDryRun(profile, token: nil, replacingToken: false) == nil)
+    state.acceptDisclosure()
+    let s = ClientSession(config: SessionConfig())
+    state.session = s
+    state.wire(s)
+    s.events.connected(SessionCreated(session: "gateway-test", provider: profile.spec, decider: "local",
+                                      stt: "off", voice_local: true))
+    #expect(state.session === s && state.status == .connected)
+    #expect(state.shownRecipients.filter { $0.contains("CC Switch") } == [profile.recipient])
+    #expect(!state.needsDisclosure)
+
+    state.pendingText = ["Preview the screen"]
+    s.events.connected(SessionCreated(session: "gateway-test", provider: profile.spec, decider: "local",
+                                      stt: "groq:voice-model", voice_local: false))
+    #expect(state.session == nil && state.needsDisclosure && s.stopped)
+    #expect(state.shownRecipients.contains("Groq"))
+    #expect(state.pendingText.map(\.text) == ["Preview the screen"])
+}
+
+@MainActor
+@Test func firstLookKeepsTheDemoBrainWhileAGatewayIsSaved() throws {
+    let state = onboardingState()
+    state.autoStartBrain = true
+    state.brainURL = "ws://127.0.0.1:8765/v1/session"
+    state.consent = Disclosure.Consent()
+    state.provider = "Magpie"
+    state.model = "group/vision"
+    var launched = false
+    state.ensureBrain = { _, _ in launched = true }
+
+    state.runFirstLook()
+
+    #expect(launched && state.firstLook)
+    #expect(state.brainProviderSpec == "fake:demo")
+    #expect(!state.brainArguments.contains("--gateway-port"))
+    #expect(state.brainAccounts.isEmpty)
 }
 
 @MainActor

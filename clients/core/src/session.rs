@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::backend::{AxAction, Backends};
 use crate::lines::{self, Line};
 use crate::media::{self, MediaKind};
+use crate::owner;
 use crate::plan::{self, Mapping};
 use crate::privacy::{self, CaptureScope, FrameGuard, TargetBinding};
 use crate::protocol::*;
@@ -31,6 +32,10 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    /// The token the launcher started the brain with. Set: `start` sends
+    /// the owner proof and fails unless the brain proves the same token, so
+    /// nothing is captured for a program that only holds the port.
+    pub owner_token: Option<String>,
 }
 
 impl ClientConfig {
@@ -42,12 +47,86 @@ impl ClientConfig {
             drive_consent: false,
             confirm: ConfirmPolicy::Deny,
             platform: platform_of(client_name).map(str::to_string),
+            owner_token: None,
         }
+    }
+}
+
+/// `start` with an owner token, when the brain did not prove it holds it.
+pub const NOT_OURS: &str = "brain not verified: the program at the brain's address did not prove it is the brain \
+     this launch started, so nothing was sent. Another program may hold the port; close Freefall and start it again";
+
+/// The brain's close reason when it serves only the app that started it
+/// (in the brain's server/__init__.py).
+const OWNER_ONLY_REASON: &str = "serves only the app that started it";
+
+/// Said instead of a bare close when another Freefall's brain holds the port.
+pub const ANOTHER_FREEFALL: &str = "another Freefall is running, and its brain serves only the Freefall that started it, \
+     so this run sent nothing. Close that Freefall first (on Windows, the \"Freefall brain\" window on the taskbar), \
+     then start Freefall again";
+
+fn closed(reason: Option<String>) -> String {
+    match reason {
+        Some(r) => format!("brain closed the session: {r}"),
+        None => "brain closed the session".into(),
+    }
+}
+
+/// A session refused because another Freefall started the brain gets the
+/// plain words; any other error stays as it is.
+fn another_freefall(error: String) -> String {
+    if error.contains(OWNER_ONLY_REASON) {
+        ANOTHER_FREEFALL.into()
+    } else {
+        error
     }
 }
 
 /// Drains the user's input since the last call (the OS monitor).
 pub type UserMonitor = Box<dyn FnMut() -> Vec<UserEvent>>;
+
+/// A key name as the planner reads it: Return or Space, under any alias.
+fn submit_key(key: &str) -> Option<&'static str> {
+    match key {
+        "return" | "enter" | "ret" | "↩" => Some("return"),
+        "space" | "spacebar" => Some("space"),
+        _ => None,
+    }
+}
+
+/// Lines whose keys go into the focused field: typing, Return with any
+/// modifiers (Ctrl+Return can submit a form), Space with Shift at most
+/// (Ctrl+Space and Win+Space are shortcuts), pressed or held.
+fn into_focused_field(line: &Line) -> bool {
+    match line {
+        Line::Type { .. } => true,
+        Line::Press { keys } => {
+            keys.iter().any(|k| submit_key(k) == Some("return"))
+                || (keys.iter().any(|k| submit_key(k) == Some("space"))
+                    && keys.iter().all(|k| submit_key(k) == Some("space") || k == "shift"))
+        }
+        Line::Hold { key } => submit_key(key).is_some(),
+        _ => false,
+    }
+}
+
+/// Typed text that leaves the field (Tab, backtab, Escape or another control
+/// character but a line break) and then types or presses more.
+fn leaves_field_then_types(line: &Line) -> bool {
+    let Line::Type { text } = line else {
+        return false;
+    };
+    let breaks = ['\n', '\r'];
+    match text
+        .char_indices()
+        .find(|(_, ch)| ch.is_control() && !breaks.contains(ch))
+    {
+        Some((i, ch)) => text[i + ch.len_utf8()..]
+            .chars()
+            .any(|c| breaks.contains(&c) || !c.is_control()),
+        None => false,
+    }
+}
 
 const KEEP_FRAMES: usize = 16;
 const KEEP_TABLES: usize = 8;
@@ -108,6 +187,12 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// The last pixel click this client posted, with the frame it was in:
+    /// a password field under it has focus for the `type` after it.
+    clicked: Option<((i64, i64), Mapping)>,
+    /// The last element line acted on a password field (`focus #N`,
+    /// `press #N`, a confirmed `type #N`).
+    secure_focus: bool,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -139,6 +224,8 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            clicked: None,
+            secure_focus: false,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -187,7 +274,7 @@ impl<T: Transport> Client<T> {
         {
             displays[..=index].rotate_right(1);
         }
-        let create = SessionCreate {
+        let mut create = SessionCreate {
             client: self.cfg.client_name.clone(),
             displays,
             modes,
@@ -201,15 +288,52 @@ impl<T: Transport> Client<T> {
             capabilities,
             drive_consent: (self.cfg.mode == Mode::Drive).then_some(self.cfg.drive_consent),
             platform: self.cfg.platform.clone(),
+            owner_nonce: None,
+            owner_proof: None,
         };
+        let mut expected = None;
+        if let Some(token) = &self.cfg.owner_token {
+            let nonce = owner::random_hex()?;
+            create.owner_proof = Some(owner::proof(token, owner::Role::App, &nonce));
+            expected = Some(owner::proof(token, owner::Role::Brain, &nonce));
+            create.owner_nonce = Some(nonce);
+        }
         self.send(ev::SESSION_CREATE, &create)?;
         let deadline = Instant::now() + timeout;
-        while Instant::now() < deadline {
-            if let Some(BrainEvent::SessionCreated(c)) = self.pump(deadline - Instant::now())? {
-                return Ok(c);
+        let Some(expected) = expected else {
+            while Instant::now() < deadline {
+                let event = self.pump(deadline - Instant::now()).map_err(another_freefall)?;
+                if let Some(BrainEvent::SessionCreated(c)) = event {
+                    return Ok(c);
+                }
             }
+            return Err("no session.created from the brain".into());
+        };
+        // Until the brain proves the token, nothing it sends is acted on:
+        // only session.created is read and every other event is dropped (no
+        // command runs, no element table or confirmation reply goes out), as
+        // in the Mac app. A brain started with a token closes a session that
+        // does not prove it; one that does not answer is no more ours.
+        while Instant::now() < deadline {
+            let text = match self.t.recv(deadline - Instant::now()) {
+                Ok(None) | Ok(Some(Incoming::Binary(_))) => continue,
+                Ok(Some(Incoming::Text(t))) => t,
+                Ok(Some(Incoming::Closed)) => {
+                    let why = closed(self.t.close_reason());
+                    return Err(another_freefall(format!("{NOT_OURS} ({why})")));
+                }
+                Err(e) => return Err(format!("{NOT_OURS} ({e})")),
+            };
+            let Ok(BrainEvent::SessionCreated(c)) = BrainEvent::parse(&text) else {
+                continue;
+            };
+            if !c.owner_proof.as_deref().is_some_and(|p| owner::matches(p, &expected)) {
+                return Err(NOT_OURS.into());
+            }
+            self.handle(&BrainEvent::SessionCreated(c.clone()))?;
+            return Ok(c);
         }
-        Err("no session.created from the brain".into())
+        Err(format!("{NOT_OURS} (no session.created from the brain)"))
     }
 
     pub fn send_text(&mut self, text: &str) -> Result<(), String> {
@@ -326,7 +450,7 @@ impl<T: Transport> Client<T> {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
             Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
-            Some(Incoming::Closed) => return Err("brain closed the session".into()),
+            Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
@@ -483,26 +607,82 @@ impl<T: Transport> Client<T> {
             let planned: Vec<String> = events.iter().map(ToString::to_string).collect();
             return Ok(json!({ "via": "dry-run", "planned": planned }));
         }
-        match self.b.input.post(&events, self.cfg.mode, target) {
-            Ok(via) => Ok(json!({ "via": via })),
+        // Fail closed: typing into a password field needs the user's yes on
+        // this very line, whatever the brain could name. Nothing is typed;
+        // the brain asks and sends the line again with `confirmed`.
+        // Return submits the field and Space presses what has focus, so they
+        // need the yes too; text that leaves the field with Tab and goes on
+        // lands in a field this read never saw, so it needs one whatever the
+        // focus (found in review).
+        if c.confirmed != Some(true)
+            && (leaves_field_then_types(&line) || (into_focused_field(&line) && self.types_into_secure()))
+        {
+            return Err(privacy::SECURE_FIELD.into());
+        }
+        let via = self.post(&c.cmd_id, &events, target)?;
+        match line {
+            Line::Click { x, y, .. } | Line::Double { x, y } => {
+                self.clicked = Some(((x, y), mapping));
+                self.secure_focus = false;
+            }
+            _ => {}
+        }
+        Ok(json!({ "via": via }))
+    }
+
+    fn post(
+        &mut self,
+        cmd_id: &str,
+        events: &[plan::PlannedEvent],
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        self.b.input.post(events, self.cfg.mode, target).inspect_err(|e| {
+            // Part of the events may have gone out: let go of anything
+            // the agent still holds before reporting the failure.
+            let released = self.release_input();
+            if !released.is_empty() {
+                self.log.push(format!("released after a failed post: {released:?}"));
+            }
+            if self.cfg.platform.as_deref() == Some("windows")
+                && self.cfg.mode == Mode::Background
+                && e == "off_target_window"
+                && let Some(hint) = refusal_hint(events)
+            {
+                self.refusals.push(InputRefusal {
+                    cmd_id: cmd_id.to_string(),
+                    hint,
+                });
+            }
+        })
+    }
+
+    /// Whether keys would land in a password field of the bound target: the
+    /// last element line focused one, it has keyboard focus, or the last
+    /// click landed in one. Reads roles, frames and focus only (no value).
+    /// Fails closed: a read that fails (a timeout, a dead bus) or no frame
+    /// to read it for counts as a password field. Without a target nothing
+    /// is read (no other app's tree): Background needs a target, and this
+    /// client refuses Drive, so it counts as one too.
+    fn types_into_secure(&mut self) -> bool {
+        if self.secure_focus {
+            return true;
+        }
+        let Some(target) = self.binding() else {
+            return true;
+        };
+        let (clicked, m) = match self.clicked {
+            Some((p, m)) => (Some(p), m),
+            None => match self.frames.back() {
+                Some((_, m)) => (None, *m),
+                None => return true,
+            },
+        };
+        match self.b.ax.tree(target, m.region, m.frame) {
+            Ok(tree) => privacy::types_into_secure(&tree, target, clicked),
             Err(e) => {
-                // Part of the events may have gone out: let go of anything
-                // the agent still holds before reporting the failure.
-                let released = self.release_input();
-                if !released.is_empty() {
-                    self.log.push(format!("released after a failed post: {released:?}"));
-                }
-                if self.cfg.platform.as_deref() == Some("windows")
-                    && self.cfg.mode == Mode::Background
-                    && e == "off_target_window"
-                    && let Some(hint) = refusal_hint(&events)
-                {
-                    self.refusals.push(InputRefusal {
-                        cmd_id: c.cmd_id.clone(),
-                        hint,
-                    });
-                }
-                Err(e)
+                self.log
+                    .push(format!("focus read failed, counted as a password field: {e}"));
+                true
             }
         }
     }
@@ -620,6 +800,14 @@ impl<T: Transport> Client<T> {
         // action (or Press on a text field, which focuses) is refused
         // recoverably so the planner can use coordinates or ask for Drive.
         // Dry-run above already planned it without posting anything.
+        // A password row: every element line on it would focus it (`type #N`
+        // focuses it before the keys), so in Background it is refused here,
+        // before the `secure_field` check, whether or not the line carries the
+        // yes: the user is never asked for a line that cannot run.
+        let secure_row = current.role == privacy::SECURE_ROLE;
+        if self.cfg.mode == Mode::Background && secure_row {
+            return Err(privacy::SECURE_BACKGROUND_FOCUS.into());
+        }
         if self.cfg.mode == Mode::Background
             && (matches!(action, AxAction::Focus)
                 || (matches!(action, AxAction::Press)
@@ -639,7 +827,24 @@ impl<T: Transport> Client<T> {
             };
             return Ok(json!({ "via": "dry-run", "planned": [format!("ax {verb} #{n}")], "element": read_back }));
         }
+        // Focus moves to this element (or stays where it was if acting fails).
+        self.clicked = None;
+        let secure = current.role == privacy::SECURE_ROLE;
+        if secure && let AxAction::Insert(text) = &action {
+            // Never typed into without the user's yes on this line. With it:
+            // AX focus, then the keys (a password field's value is never read
+            // or set through accessibility).
+            if c.confirmed != Some(true) {
+                return Err(privacy::SECURE_FIELD.into());
+            }
+            self.b.ax.act(target, &current, &AxAction::Focus)?;
+            self.secure_focus = true;
+            let events = plan::plan(&Line::Type { text: text.clone() }, &m)?;
+            let via = self.post(&c.cmd_id, &events, Some(target))?;
+            return Ok(json!({ "via": via, "element": read_back }));
+        }
         let via = self.b.ax.act(target, &current, &action)?;
+        self.secure_focus = secure;
         Ok(json!({ "via": via, "element": read_back }))
     }
 

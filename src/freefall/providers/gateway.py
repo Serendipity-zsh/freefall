@@ -63,7 +63,7 @@ async def check(spec: str, port: int, *, timeout: float = 20) -> Check:
     except httpx.ConnectError:
         return "connection"
     except ProviderError as exc:
-        match exc.status_code:
+        match exc.status:
             case 401 | 403:
                 return "auth"
             case 402 | 429:

@@ -15,3 +15,14 @@ import Testing
     #expect(GatewayPlanner.Check.read(Data(#"{"result":"auth"}"#.utf8)) == .auth)
     #expect(GatewayPlanner.Check.read(Data(#"{"result":"anything-else"}"#.utf8)) == .unavailable)
 }
+
+@Test(arguments: GatewayPlanner.allCases)
+func gatewayLaunchPinsTheCheckedModelAndPort(gateway: GatewayPlanner) throws {
+    let profile = try #require(GatewayPlanner.Profile(gateway: gateway, model: "checked-model", port: 9342))
+    let bundle = "/Freefall.app"
+    let command = try BrainLaunch.command(install: nil, bundlePath: bundle, uvCandidates: [], host: "127.0.0.1",
+                                          port: 8765, providerSpec: profile.spec, extraArguments: profile.portArguments,
+                                          exists: { $0 == BrainLaunch.bundledPython(bundlePath: bundle) })
+    #expect(Array(command.arguments.suffix(4)) == ["--provider", profile.spec, "--gateway-port", "9342"])
+    #expect(!command.arguments.contains("--app-provider"))
+}

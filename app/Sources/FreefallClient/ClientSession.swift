@@ -13,10 +13,13 @@ public struct SessionConfig {
     /// before anything else leaves the app. nil for any other brain: there
     /// the brain's own settings decide and this client can only be stricter.
     public var ownerToken: String?
+    /// The exact model checked in Settings for an app-managed gateway.
+    public var expectedPlanner: String?
     public var targetApp: String?
     /// `screen` (default): stream the whole display. `app`: Private mode.
     public var captureMode: CaptureMode = .defaultMode
-    /// Ask before sending, deleting, paying or entering credentials. Off: never ask.
+    /// Ask before sending, deleting, paying or entering credentials. Off: ask
+    /// only before quitting an app or closing a window or tab.
     public var confirmations = true
     /// How long the confirmation pill waits before answering no. The brain's
     /// countdown is a backstop (it keeps the request open longer); Settings
@@ -55,6 +58,11 @@ public struct SessionConfig {
     public var speech: SpeechSettings?
     /// The OpenAI key for the optional cloud voice, read only when it is picked.
     public var speechKey: () -> String? = { nil }
+    /// Push to talk's last speech path (OnDeviceSpeech.swift): nil = none
+    /// (freefall-client). The app passes Apple's on-device recognizer.
+    public var onDeviceSpeech: OnDeviceRecognizer?
+    /// The language Apple's on-device speech listens for.
+    public var speechLocale: Locale = .current
     /// Install the listen-only takeover tap. Drive always installs it; only
     /// the app's `--self-test` (a dry run) turns it off, so the test never
     /// asks for Input Monitoring.
@@ -186,7 +194,7 @@ public final class ClientSession {
     /// run. With an owner token only once the brain proved it; a brain the
     /// user chose (no token) as before, though capture still waits for
     /// session.created.
-    var mayTalk: Bool { brainVerified || config.ownerToken == nil }
+    var mayTalk: Bool { brainVerified || (config.ownerToken == nil && config.expectedPlanner == nil) }
 
     /// Speaks `say` lines; nil = silent. Replaceable (tests use a fake).
     public var speaker: SpeechEngine?
@@ -376,24 +384,27 @@ public final class ClientSession {
                 return false
             }
         }
-        brainVerified = true
-        if config.captureEnabled {
-            startCapture()
-        } else if config.blankFrames {
-            startBlankFrames()
+        if let planner = config.expectedPlanner, c.provider != planner {
+            events.disconnected(Self.unexpectedPlanner)
+            close()
+            return false
         }
-        stateTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.publishState() }
+        brainVerified = true
         return true
     }
 
     public static let unverifiedBrain = "Another program is answering on the brain's port and could not prove it is the brain Freefall started. Nothing was sent to it."
+    public static let unexpectedPlanner = "The brain did not confirm the checked gateway model. Check the model again in Settings > Models."
 
     /// A capturer for this session. A restart (Private mode retry) continues
     /// the numbering: the brain refuses a frame whose seq is not above the
     /// last one it has.
     func newCapturer() -> ScreenCapturer {
         let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
-            DispatchQueue.main.async { self?.sendFrame(f) }
+            DispatchQueue.main.async {
+                self?.noteScreenFrame()
+                self?.sendFrame(f)
+            }
         }
         c.seq = max(c.seq, lastFrameSeq)
         return c
@@ -506,13 +517,79 @@ public final class ClientSession {
 
     public func sendAudio(_ chunk: Data, seq: UInt32) {
         guard mayTalk else { return }
+        talk.keep(chunk)
         connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
+    }
+
+    /// This push to talk's audio, kept on this Mac only for the on-device
+    /// fallback; replaced by the next push to talk. The microphone's thread
+    /// appends while the main thread starts, ends and takes it: one lock.
+    final class TalkAudio: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pcm = Data()
+        private var keeping = false
+
+        func begin(keeping on: Bool) { lock.withLock { pcm = Data(); keeping = on } }
+        func end() { lock.withLock { keeping = false } }
+        func keep(_ chunk: Data) {
+            lock.withLock {
+                if keeping, pcm.count + chunk.count <= SpeechFallback.maxBytes { pcm.append(chunk) }
+            }
+        }
+        /// The recording, emptied: used once.
+        func take() -> Data { lock.withLock { defer { pcm = Data() }; return pcm } }
+        var copy: Data { lock.withLock { pcm } }
+    }
+
+    let talk = TalkAudio()
+    /// The kept recording (tests).
+    var talkPCM: Data { talk.copy }
+    var saidOnDeviceNotice = false
+
+    /// The brain could not transcribe this recording (`speech_fallback`):
+    /// Apple's on-device speech tries the copy kept on this Mac. The text goes
+    /// to the brain like a typed request; when nothing on this Mac can
+    /// transcribe it, the brain's message (which says what to set up) shows.
+    func transcribeOnDevice(_ pcm: Data, after e: ErrorEvent) async {
+        let recognizer = config.onDeviceSpeech
+        let locale = config.speechLocale
+        let choice = await SpeechFallback.choose(brainAsked: e.speech_fallback == true, recognizer: recognizer,
+                                                 locale: locale, hasAudio: !pcm.isEmpty)
+        var text: String?
+        if choice == .appleOnDevice, let recognizer {
+            text = try? await recognizer.transcribe(pcm, locale: locale)
+        }
+        let heard = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        await MainActor.run { self.finishOnDevice(heard, after: e) }
+    }
+
+    func finishOnDevice(_ text: String, after e: ErrorEvent) {
+        guard !text.isEmpty else {
+            overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
+            events.error(e)
+            return
+        }
+        events.log("push to talk: transcribed with Apple's on-device speech (\(e.message))")
+        if saidOnDeviceNotice {
+            overlay?.model.transcript(text)
+        } else {
+            saidOnDeviceNotice = true
+            overlay?.model.say(SpeechFallback.notice)
+        }
+        resumeInput()
+        send(EventType.inputTextAppend, InputTextAppend(text: text, spoken: true))
+    }
+
+    /// Push to talk pressed (not Live, which streams continuously).
+    public func beginTalk() {
+        talk.begin(keeping: config.onDeviceSpeech != nil)
     }
 
     /// Push to talk released. Carries the pointer at that moment, so a spoken
     /// "click" (an instant command) lands where the user points. Typed text
     /// carries none: the pointer is then on the popover, not on the app.
     public func endAudio() {
+        talk.end()
         let p = Displays.pointer
         send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
     }
@@ -736,6 +813,16 @@ public final class ClientSession {
     /// The last frame seq sent this session, across capture restarts.
     var lastFrameSeq: UInt32 = 0
 
+    /// When ScreenCaptureKit last delivered a real frame (never the gray
+    /// self-test frames). Proof that Screen Recording works even when
+    /// `CGPreflightScreenCaptureAccess()` says it does not.
+    public private(set) var lastScreenFrameAt: Date?
+
+    /// Called on the main queue for every captured screen frame.
+    public func noteScreenFrame(at date: Date = Date()) {
+        lastScreenFrameAt = date
+    }
+
     func heldFrames(_ why: SecureFieldMask.Hold?, since: Double) {
         framesHeld = why.map { ($0, since) }
         if let why {
@@ -810,11 +897,20 @@ public final class ClientSession {
         guard mayTalk || env.type == EventType.sessionCreated else { return }
         switch env.type {
         case EventType.sessionCreated:
-            guard !brainVerified else { return }  // one per session
+            guard !brainVerified, !stopped else { return }  // one per session
             if let c = try? env.payload(SessionCreated.self), created(c) {
                 sessionID = c.session
                 seenCmds.reset()  // a new session numbers its commands from 1 again
+                // The app can close here if the brain reports an unaccepted
+                // recipient. Start neither frames nor state until that check.
                 events.connected(c)
+                guard !stopped else { return }
+                if config.captureEnabled {
+                    startCapture()
+                } else if config.blankFrames {
+                    startBlankFrames()
+                }
+                stateTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.publishState() }
             }
         case EventType.labelUpdated:
             if let l = try? env.payload(LabelUpdated.self) {
@@ -887,6 +983,13 @@ public final class ClientSession {
             if let c = try? env.payload(ClockReport.self) { events.clock(c) }
         case EventType.error:
             if let e = try? env.payload(ErrorEvent.self) {
+                if e.code == "audio", e.speech_fallback == true, config.onDeviceSpeech != nil {
+                    let pcm = talk.take()
+                    if !pcm.isEmpty {
+                        Task { await self.transcribeOnDevice(pcm, after: e) }
+                        return
+                    }
+                }
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
                 // A plain line that fits; the app puts the whole reason in the answer card.
                 overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
@@ -1184,7 +1287,7 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
-            let out = backend.execute(command, mapping: mapping)
+            let out = backend.execute(command, mapping: mapping, confirmed: cmd.confirmed == true)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 self.finish(cmd, out)
@@ -1210,7 +1313,7 @@ public final class ClientSession {
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
             let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
-                                             axOnly: cmd.ax_only == true)
+                                             axOnly: cmd.ax_only == true, confirmed: cmd.confirmed == true)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
                 if out.ok, case .draw(let d) = command, let area = out.area {
